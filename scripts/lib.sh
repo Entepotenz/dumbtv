@@ -33,12 +33,14 @@ load_conf() {
   DNSFILTER=${DNSFILTER:-1}
   SYSTEM_DNS=${SYSTEM_DNS:-0}
   FILTER_AUTOSTART=${FILTER_AUTOSTART:-1}
+  FILTER_ALWAYS_ON=${FILTER_ALWAYS_ON:-1}
   DNS_UPSTREAM=${DNS_UPSTREAM:-}
   [[ -f $CONF ]] && source "$CONF"
   KEEP_APPS=${KEEP_APPS:-}; REMOVE_EXTRA=${REMOVE_EXTRA:-}
   PRIME=${PRIME:-1}; ALEXA=${ALEXA:-1}; LAUNCHER=${LAUNCHER:-1}; DNSFILTER=${DNSFILTER:-1}
   SYSTEM_DNS=${SYSTEM_DNS:-0}
   FILTER_AUTOSTART=${FILTER_AUTOSTART:-1}
+  FILTER_ALWAYS_ON=${FILTER_ALWAYS_ON:-1}
   DNS_UPSTREAM=${DNS_UPSTREAM:-}
 }
 
@@ -163,6 +165,48 @@ need_device() {
   grep -q install-existing <<<"$(dev 'cmd package help')" && REINSTALL=1 || REINSTALL=0
 }
 
+# Snapshots and logs are kept per TV, so two TVs set up from one checkout never share them
+# (#242). The folder is named by model and a checksum of the serial number: it tells TVs
+# apart without putting the serial in a path the output prints. Call after need_device;
+# REPORT then names this TV's folder.
+use_device_report() {
+  local base=$REPORT model id
+  model=$(dev1 getprop ro.product.model | sed 's/[^A-Za-z0-9._-]/_/g')
+  id=$(dev1 getprop ro.serialno)
+  [[ -n $id ]] || id=$(dev1 settings get secure android_id)
+  REPORT="$base/${model:-tv}-$(printf '%s' "$id" | cksum | awk '{print $1}')"
+  mkdir -p "$REPORT"
+  adopt_flat_report "$base"
+}
+
+# dumbtv before 1.13 wrote report/settings-before-*.txt and debloat.txt in report/ itself,
+# from whichever TV ran first. They move into this TV's folder only when they were taken on
+# this TV: android_id and bluetooth_address survive everything dumbtv changes. A snapshot
+# that carries neither is copied, as it was used before, since most checkouts set up one TV.
+adopt_flat_report() {
+  local base=$1 now key was is f
+  [[ -f $base/settings-before-secure.txt && ! -f $REPORT/settings-before-secure.txt ]] || return 0
+  now=$(dev 'settings list secure' | tr -d '\r')
+  for key in android_id bluetooth_address; do
+    was=$(tr -d '\r' < "$base/settings-before-secure.txt" | grep -m1 "^$key=")
+    is=$(printf '%s\n' "$now" | grep -m1 "^$key=")
+    [[ -n $was && -n $is ]] || continue
+    if [[ $was != "$is" ]]; then
+      note "report/ holds another TV's settings snapshot; it stays there for that TV"
+      return 0
+    fi
+    for f in settings-before-secure.txt settings-before-global.txt debloat.txt; do
+      [[ -f $base/$f ]] && mv "$base/$f" "$REPORT/$f"
+    done
+    note "moved this TV's settings snapshot from report/ into ${REPORT#$ROOT/}/"
+    return 0
+  done
+  for f in settings-before-secure.txt settings-before-global.txt debloat.txt; do
+    [[ -f $base/$f ]] && cp "$base/$f" "$REPORT/$f"
+  done
+  note "copied the settings snapshot in report/ for this TV: nothing in it names the TV it came from"
+}
+
 # Data file for this Fire OS generation. Fire OS 6 (Android 7.1) has its own lists in
 # data/fireos6/; a file missing there falls back to the Fire OS 7/8 one in data/fireos/.
 # Before need_device has run (SDK=0) this is always the Fire OS 7/8 file.
@@ -277,7 +321,8 @@ gateway() {
   [[ -z $gw ]] && gw=$(dev 'getprop dhcp.wlan0.gateway' | tr -d '\r')
   printf '%s' "$gw"
 }
-uid_of()     { dev "dumpsys package $1" | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -1; }
+# Android 14 prints appId= where older releases print userId=.
+uid_of()     { dev "dumpsys package $1" | sed -nE 's/.*(userId|appId)=([0-9]+).*/\2/p' | head -1; }
 present() {
   local out rc=0
   out=$(dev_ok "pm path $1") || rc=$?
@@ -299,12 +344,22 @@ reboot_wait() {
   fi
   note "rebooting the TV"
   adb_reconnect
-  local i before retried=0
+  local i before retried=0 refused=0 told=0
   before=$(boot_id)
   ask_reboot
   sleep "$BOOT_SECONDS"
   for i in $(seq 1 30); do
-    "$ADB" connect "$SERIAL" >/dev/null 2>&1 || true
+    # Some Fire OS 8 TVs come back with ADB debugging switched off: the address answers and
+    # refuses port 5555 (#191, #192). Switching it off and on lets this wait carry on.
+    case $("$ADB" connect "$SERIAL" 2>&1) in
+      *refused*) refused=$((refused+1)) ;;
+      *) refused=0 ;;
+    esac
+    if [[ $refused -ge 6 && $told == 0 ]]; then
+      note "the TV refuses adb. If it shows its home screen, ADB debugging switched itself off:"
+      note "turn it off and on in Developer Options and allow this computer; this keeps waiting"
+      told=1
+    fi
     if [[ $(dev1 getprop sys.boot_completed) == 1 ]]; then
       if [[ $(boot_id) != "$before" ]]; then
         note "booted"
@@ -317,8 +372,9 @@ reboot_wait() {
       sleep "$BOOT_SECONDS"
       continue
     fi
-    sleep 5
+    sleep "${BOOT_POLL_SECONDS:-5}"
   done
+  [[ $refused -gt 0 ]] && die "the TV refuses adb: turn ADB debugging off and on in Developer Options, then run this again"
   die "device did not report boot_completed; check the TV by hand before running anything else"
 }
 

@@ -13,7 +13,7 @@ import android.text.TextPaint;
 import android.text.TextUtils;
 import android.view.View;
 
-/** A card drawn in one pass: banner, or icon plus name, or an input name; focus ring on top. */
+/** A card drawn in one pass: banner, or icon, or an input name; focus ring on top. */
 final class Tile extends View {
     private static final float FOCUS_SCALE = 1.08f;
 
@@ -31,6 +31,9 @@ final class Tile extends View {
     private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint inner = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint under = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    /** With Tile fill › See-through, inputs wear the corner chips' look: a faint fill, the accent on focus. */
+    private final boolean chip;
+    private final int accent;
     private boolean moving;
     private final AfterglowTile afterglow;
 
@@ -42,7 +45,7 @@ final class Tile extends View {
         this.title = title;
         this.cardW = cardW;
         this.cardH = cardH;
-        boolean app = Catalog.APPS.equals(kind);
+        boolean app = Catalog.isApp(kind);
         afterglow = app && "afterglow".equals(Config.get(c).get(Config.TILE_STYLE))
                 ? new AfterglowTile(c, item.id, title, accent) : null;
         labelH = item.recommendation ? Ui.dp(c, 46) : app && afterglow == null ? Ui.dp(c, 26) : 0;
@@ -51,7 +54,10 @@ final class Tile extends View {
         radius = Ui.dp(c, 10);
         stroke = Ui.dp(c, afterglow == null ? 2.5f : 1f);
 
-        fill.setColor(app ? Ui.SURFACE : 0xFF17181B);
+        boolean clear = "clear".equals(Config.get(c).get(Config.TILE_FILL));
+        chip = !app && clear;
+        this.accent = accent;
+        fill.setColor(clear ? Ui.CHIP_IDLE : app ? Ui.SURFACE : 0xFF17181B);
         ring.setStyle(Paint.Style.STROKE);
         ring.setStrokeWidth(stroke);
         ring.setColor(accent);
@@ -107,6 +113,11 @@ final class Tile extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         Drawable banner = item.banner, icon = item.icon;
+        if (chip) {
+            boolean on = isFocused() && !moving;
+            fill.setColor(on ? accent : Ui.CHIP_IDLE);
+            inner.setColor(on ? Ui.ink(accent) : Ui.CHIP_TEXT);
+        }
         canvas.save();
         canvas.clipPath(clip);
         canvas.drawRect(card, fill);
@@ -122,12 +133,11 @@ final class Tile extends View {
             } else banner.setBounds(0, 0, cardW, cardH);
             banner.draw(canvas);
         } else if (icon != null) {
-            int size = cardH * 46 / 100;
-            int left = (cardW - size) / 2, top = cardH * 12 / 100;
+            int size = cardH * 54 / 100;
+            int left = (cardW - size) / 2, top = (cardH - size) / 2;
             icon.setBounds(left, top, left + size, top + size);
             icon.draw(canvas);
-            drawLine(canvas, inner, cardW / 2f, cardH - cardH * 13 / 100f);
-        } else if (!Catalog.APPS.equals(kind)) {
+        } else if (!Catalog.isApp(kind)) {
             drawLine(canvas, inner, cardW / 2f, cardH / 2f - (inner.ascent() + inner.descent()) / 2);
         }
         if (moving) canvas.drawColor(0x99000000);
@@ -143,7 +153,7 @@ final class Tile extends View {
             float r = Ui.dp(getContext(), 3.5f);
             canvas.drawCircle(cardW - r * 3, r * 3, r, dot);
         }
-        if (isFocused() || moving) {
+        if (moving || isFocused() && !chip) {
             float half = stroke / 2;
             ring.setPathEffect(moving ? new DashPathEffect(new float[] {stroke * 3, stroke * 2}, 0) : null);
             canvas.drawRoundRect(half, half, cardW - half, cardH - half, radius - half, radius - half, ring);
@@ -159,7 +169,7 @@ final class Tile extends View {
             under.setColor(Ui.TEXT);
             return;
         }
-        boolean label = banner != null && (labelAlways || labelOnFocus && isFocused());
+        boolean label = labelAlways || labelOnFocus && isFocused();
         if (labelH > 0 && label) {
             drawLine(canvas, under, cardW / 2f, cardH + labelH - Ui.dp(getContext(), 6));
         }

@@ -25,6 +25,21 @@ adb shell settings get secure accessibility_enabled             # 0 = off
 Run `./scripts/launcher.sh -y`. It switches the service off and on again, which is
 what makes Android bind it.
 
+On Fire OS 8 this also happens when the TV runs out of memory, for example while
+Prime Video plays HDR on a TV with 2 GB or less (#162). Android 11 kills the launcher
+along with other apps and then never binds a killed accessibility service again until
+the setting changes; Fire OS 7 binds it again by itself. The same
+`./scripts/launcher.sh -y` fixes it.
+
+### The TV wakes from standby on Amazon's home screen
+
+Going to standby, Fire OS brings Amazon's home up with the screen already off. Up to
+dumbtv home 1.9 the guard then mistook its own cover window for the user leaving
+Amazon's home, and Android held its launch back for minutes while the screen was off,
+so the TV woke on Amazon's home and stayed there until an app was opened and closed
+(#153). From 1.10 dumbtv home is back in front within a second of standby. Update with
+`./scripts/launcher.sh -y`.
+
 ### `verify.sh` says the home hook is enabled but not bound
 
 Enabled is a setting; bound means the service is actually running. `verify.sh`
@@ -46,6 +61,9 @@ The service was switched on and Fire OS never started it. Two causes are known:
   screen; enter the PIN and run it again.
 - **A11yAuthorizer.** Some builds run only accessibility services Amazon trusts.
   `launcher.sh` says so when the log shows it; nothing on the adb side gets past it.
+
+On a Hisense AFTHA001 a second run bound it with nothing changed (PR #193), so
+`launcher.sh` now switches the service off and on once more before it reports this.
 
 ### Amazon's Network status screen has nothing highlighted
 
@@ -98,6 +116,25 @@ Amazon's Live TV app claims every input and then shows its settings or a channel
 scan. Set Options › Open inputs with › **Automatic** (the default from launcher
 1.2), which uses the launcher's own input screen when that happens.
 
+### "Open inputs with: The TV's app" still opens the built-in screen
+
+On some Fire TV Edition sets (confirmed on an Insignia AFTEAMR311, Fire OS 6),
+`tv` and `auto` both fall back to the launcher's own input screen no matter
+what, with no warning. This is not a bug to chase: `Input.intent()` decides
+whether to hand off by checking whether any app resolves the standard Android
+passthrough URI (`content://android.media.tv/passthrough/...`). On these sets
+Amazon's own passthrough player never registers for that URI at all — it only
+answers its own `tvinput://tunenow` scheme, gated behind the signature
+permission `com.amazon.tv.permission.TUNE_INPUT`, which a sideloaded app can
+never hold. There is nothing for the generic check to find, so it always falls
+through, however `switch` is set.
+
+Confirm with `adb shell cmd package query-activities --brief -a
+android.intent.action.VIEW -d 'content://android.media.tv/passthrough/<input
+id>'`: "No activities found" on a set like this means `tv` and `auto` cannot
+work here. Set `switch=home` to stop asking and use the built-in screen on
+purpose; `catalog/devices/` is the place to confirm a specific model.
+
 ## Inputs
 
 ### The TV sleeps while something is playing on HDMI
@@ -149,10 +186,40 @@ own boot start brings the filter up instead. `verify.sh` accepts a running `tunN
 interface in that case. The number changes between boots (`tun0`, then `tun1`).
 
 If the setting is there and a tunnel is up, yet DNS still goes around it, the
-always-on VPN and the app's own boot start are racing (seen on an AFTTI43, issue
-#58). Add `FILTER_AUTOSTART=0` to `dumbtv.conf` and run `./scripts/dnsfilter.sh`
-again. Fire OS 6 needs the app's own start, so the script ignores this setting
-there.
+filter rebuilt its VPN during the boot. Setups from before dumbtv 1.11 let
+personalDNSfilter rebuild it whenever the network's DNS servers changed, as they do
+while a TV starts, most often with Ethernet and Wi-Fi both connected. A rebuild that
+reuses the name `tun0` can leave Fire OS 7 routing the VPN's traffic through the old
+interface's routing table, which is empty. `ip rule` then names a table that
+`ip route show table all | grep tun` does not. Run `./scripts/dnsfilter.sh` again:
+it now turns that rebuild off.
+
+If it still happens, the always-on VPN and the app's own boot start are racing.
+Either can be switched off in `dumbtv.conf`, then run `./scripts/dnsfilter.sh` again:
+
+- `FILTER_ALWAYS_ON=0` leaves the start to the app's own boot receiver, so the system
+  no longer brings the VPN up early in the boot. This fixed an AFTKRT on RS8185.3898N
+  (#226). The VPN is then not restarted by Android if the app dies; dumbtv home still
+  wakes it.
+- `FILTER_AUTOSTART=0` leaves the start to the always-on VPN (an AFTTI43, issue #58).
+  Fire OS 6 needs the app's own start, so the script ignores this setting there.
+
+Not both: with both off nothing starts the filter, and the script refuses it.
+
+### Blocked hosts resolve again after an app crashed or the TV ran out of memory
+
+Android does not restart a VPN whose app was killed. When the TV runs short of
+memory it kills the filter along with other apps (#162), and from then on Amazon's
+hosts resolve normally. dumbtv home 1.8 and later start it again, without showing
+the app, whenever the home screen opens and every 15 minutes. Without dumbtv home,
+or with `FILTER_AUTOSTART=0` (the app then ignores that request), reboot the TV or
+open personalDNSfilter once:
+
+```sh
+adb shell am start -n dnsfilter.android/.DNSProxyActivity
+```
+
+Never force-stop it; see above.
 
 ### Use resolvers other than the router
 
@@ -198,6 +265,30 @@ reports while it runs, so:
 Fire OS 7 and 8 leave `net.dns1` to `net.dns4` empty, so there this step adds
 nothing and only the gateway is routed.
 
+### Blocked hosts are blocked, but nothing else resolves
+
+Apps that reach a server by its local address (Plex, Channels DVR) keep working,
+while YouTube and anything else that needs a name says it cannot connect. On the
+TV, `ping www.youtube.com` answers `unknown host`, and `dnsfilter.sh` prints
+`NO ANSWER from ...` in its self-test. The filter answers its own list itself and
+forwards everything else to the router, and the router is not answering the TV.
+
+Seen on an Android 14 Fire TV (AFTCU9343B) on an IoT Wi-Fi that hands out a Pi-hole on another
+subnet as its only resolver and drops DNS to the gateway. Check what the network
+hands out:
+
+```sh
+adb shell dumpsys connectivity | grep -o 'DnsAddresses: \[[^]]*\]'
+```
+
+If that is not the gateway, point the filter at it (see "Use resolvers other than
+the router" above) and run `./scripts/dnsfilter.sh` again:
+
+```sh
+./scripts/configure.sh --dns-upstream <resolver-ip>    # the address from DnsAddresses
+./scripts/dnsfilter.sh
+```
+
 ### The filter stopped working after the TV changed network
 
 The config pins `detectDNS = false`, an explicit `fallbackDNS` and
@@ -232,12 +323,25 @@ A host it needs is blocked. Remove that exact host from
 needs its video CDN and Amazon's push service: answer yes to Prime in
 `configure.sh` (`PRIME=1`, the default) and both stay reachable.
 
-### The clock is wrong on Fire OS 6
+### The clock is wrong on Fire OS 6 or 8
 
-Fire OS 6 syncs its clock over the active network, which is the DNS-only VPN.
-`SYSTEM_DNS=1` in `dumbtv.conf` lets system apps bypass the filter so the clock
-syncs. Every app running as the system user then bypasses it too, so it is off by
-default and ignored on Fire OS 7 and 8, which keep their clock anyway.
+Fire OS 6 syncs its clock over the active network, which is the DNS-only VPN. A Fire
+OS 8 stick (AFTKRT) that loses power when the TV turns off booted with the clock
+weeks behind and never set it while the filter ran (#196).
+
+`SYSTEM_DNS=1` in `dumbtv.conf` (`./scripts/configure.sh --system-dns 1`, then
+`./scripts/dnsfilter.sh -y`) lets system apps bypass the filter so the clock syncs.
+Every app running as the system user then bypasses it too, so it is off by default.
+Fire OS 7 sets its clock through the filter, and the setting is ignored there.
+
+Without it, give the TV an NTP server by address, which needs no lookup:
+`adb shell settings put global ntp_server <address>`, for example a time server on
+your own network. Not the router's address: the filter routes that into its tunnel,
+which only carries DNS. `adb shell settings delete global ntp_server` undoes it.
+
+If Private DNS is on (`adb shell settings get global private_dns_mode` says
+`hostname`), a clock that starts behind the server's certificate stops every lookup,
+the time sync's included: `adb shell settings put global private_dns_mode off`.
 
 ### The VPN consent box is stuck on screen
 
@@ -259,9 +363,11 @@ adb reboot
 
 ### Prime Video does not open
 
-`com.amazon.firebat` is Prime Video on Fire OS 6, 7 and 8, despite the name. It is
-on `never-disable.txt` now; a TV debloated by an older version can get it back
-with `./scripts/restore.sh` or `adb shell pm enable --user 0 com.amazon.firebat`.
+`com.amazon.firebat` is Prime Video on Fire OS 6, 7 and 8, despite the name. dumbtv
+disabled it until October 2026 and it is on `never-disable.txt` now, but a later run
+did not switch it back on, so on a TV debloated back then Prime Video stays gone from
+dumbtv home and closes at once from Amazon's (#175). `verify.sh` warns "off, but the TV
+needs them", and `./scripts/debloat.sh -y` turns it back on; no factory reset is needed.
 Also check that `PRIME=1` is set in `dumbtv.conf`.
 
 ### Prime Video says "Internet connection error" on Fire OS 6
@@ -353,8 +459,10 @@ level and switch to `data/fireos6/` on their own.
   untick every list, press the edit button on the last row (named `<new>`), set
   the URL to
   `file:///storage/emulated/0/Android/media/dnsfilter.android/dumbtv-blocklist.txt`
-  (three slashes), tick Active, OK, and reboot. There is no add button: the
-  `<new>` row is how an entry is added.
+  (three slashes), tick Active, OK, then untick Configure filter update (or press
+  BACK) and reboot. The app saves the table only on that untick or BACK: HOME or a
+  reboot straight after OK loses the edits. There is no add button: the `<new>` row
+  is how an entry is added.
 - **The app's screen will not move with the remote.** It is a phone layout
   letterboxed on the TV, and on some TVs it ignores `input tap` too. TAB moves
   through every control in a fixed order: `adb shell input keyevent KEYCODE_TAB`
@@ -370,6 +478,10 @@ level and switch to `data/fireos6/` on their own.
   both, wallpapers in name order, and a settings file pushed to the media folder is
   applied once, then remembered, so it does not overwrite a later change made in
   Options. [launcher/README.md](../launcher/README.md) has the commands.
+- **ADB is off after a reboot.** Some TVs reach their home screen with ADB debugging
+  switched off, so the scripts wait and the address refuses port 5555 (#191). They say
+  so after about half a minute: turn ADB debugging off and on in Developer Options,
+  allow this computer again, and the run carries on by itself.
 - **HOME stays on Amazon's home with launcher 1.1.** Android 11 needs the
   launcher to have a visible window first; 1.2 waits for its cover window. Update
   with `./launcher/install.sh`.

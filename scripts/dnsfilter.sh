@@ -14,6 +14,10 @@ if [[ $DNSFILTER == 0 ]]; then
   note "DNSFILTER=0 in dumbtv.conf — skipping. Re-run ./scripts/configure.sh to change that."
   exit 0
 fi
+# With both off nothing starts the filter at boot: the app ignores dumbtv home's wake too.
+if [[ $FILTER_ALWAYS_ON == 0 && $FILTER_AUTOSTART == 0 ]]; then
+  die "FILTER_ALWAYS_ON=0 and FILTER_AUTOSTART=0 leave nothing to start the filter at boot; set one back to 1 in $CONF"
+fi
 
 PKG=dnsfilter.android
 APK_VERSION=1506103
@@ -81,10 +85,16 @@ fi
 
 step "app"
 app_version() { dev "dumpsys package $PKG" | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -1; }
-if [[ $DRY_RUN == 0 && $(app_version) == "$APK_VERSION" ]]; then
+have=""
+[[ $DRY_RUN == 0 ]] && have=$(app_version)
+if [[ $DRY_RUN == 0 && $have == "$APK_VERSION" ]]; then
   # Reinstalling replaces the running always-on VPN, which drops a network adb session
   # mid-install. The pinned version is already there, so there is nothing to gain.
   note "personalDNSfilter $APK_VERSION already installed"
+elif [[ $DRY_RUN == 0 && -n $have && $have -gt $APK_VERSION ]]; then
+  # adb refuses a downgrade, and getting round that means uninstalling, which wipes the
+  # app's own setup. A newer build the owner installed stays (#238).
+  note "personalDNSfilter $have is newer than the pinned $APK_VERSION; keeping it"
 elif [[ $DRY_RUN == 0 ]]; then
   fetch "$APK" "$APK_URL" || die "could not download $APK_URL"
   if command -v sha256sum >/dev/null; then got=$(sha256sum "$APK" | awk '{print $1}')
@@ -104,38 +114,48 @@ acmd pm enable --user 0 $PKG >/dev/null 2>&1
 # The VPN consent dialog renders phone-sized on TVs and often ignores the
 # remote. Pre-granting the app-op skips it entirely.
 acmd appops set $PKG ACTIVATE_VPN allow >/dev/null
+# TCL's TclAppBoot keeps an app without the AUTO_START app-op from starting its service on
+# its own, so the VPN never came up (#176). Builds without that op refuse the name.
+acmd appops set $PKG AUTO_START allow >/dev/null || true
 acmd dumpsys deviceidle whitelist +$PKG >/dev/null
 
 step "config"
 if [[ $DRY_RUN == 0 ]]; then
   fetch "$CONF_OUT" "$CONF_URL" || die "could not download the upstream config"
-  # No filterAutoUpdateURL: the list is pushed by this script, so the TV never
-  # downloads a blocklist and cannot end up with a half-written one.
+  # An empty filterAutoUpdateURL: the list is pushed by this script, so the TV never
+  # downloads a blocklist and cannot end up with a half-written one. Empty, not commented
+  # out: when the app sees a new version it merges the config with its defaults, keeping only
+  # the keys present, so a missing one came back as the app's own lists (#207).
   # previousAutoUpdateURL must match the (now empty) update URL: the template ships "<none>",
   # and a mismatch makes the app "update" at start and write an empty list over the pushed one.
+  # routeUnderlyingDNS stays off, as upstream ships it. On, the app rebuilds its VPN whenever
+  # the network's DNS servers change, as they do while a TV boots; on Fire OS 7 a rebuild that
+  # reused the name tun0 left Android routing the VPN's traffic through the old tun0's table,
+  # so DNS went around a running filter. The router is in routeIPs either way.
   if [[ -n $upstream ]]; then
     fb=$upstream
   else
     fb="\\#router; [$GW]::53::UDP"
   fi
   sed -i.dumbtv \
-    -e 's|^filterAutoUpdateURL = |#filterAutoUpdateURL = |' \
+    -e 's|^filterAutoUpdateURL = .*|filterAutoUpdateURL = |' \
     -e 's|^previousAutoUpdateURL = .*|previousAutoUpdateURL = |' \
     -e 's|^detectDNS = .*|detectDNS = false|' \
     -e "s|^fallbackDNS = .*|fallbackDNS = $fb|" \
     -e "s|^routeIPs =.*|routeIPs = $ROUTES|" \
-    -e 's|^routeUnderlyingDNS = .*|routeUnderlyingDNS = true|' \
+    -e 's|^routeUnderlyingDNS = .*|routeUnderlyingDNS = false|' \
     -e 's|^showInitialInfoPopUp = .*|showInitialInfoPopUp = false|' \
     -e 's|^reloadIntervalDays = .*|reloadIntervalDays = 3650|' \
     -e 's|^filterHostsFile = .*|filterHostsFile = FILTERHOSTS.TXT|' \
     "$CONF_OUT"
   # Fire OS 6 sends its time sync over the active network, which is this DNS-only
-  # VPN. Whitelisting "android" lets its clock reach NTP, but it unfilters every
-  # package running as the system user (on Fire OS 7 that includes Amazon's
-  # protected logmanager). Fire OS 7/8 keep their clock without it, so it is honoured
-  # on Fire OS 6 only. Opt-in: SYSTEM_DNS=1.
-  if [[ ${SYSTEM_DNS:-0} == 1 && $SDK -ge 28 ]]; then
-    note "SYSTEM_DNS=1 only applies to Fire OS 6; $(fireos_name) keeps its clock without it, so it stays off"
+  # VPN, and a Fire OS 8 stick (AFTKRT) set its clock only from an NTP server given as an
+  # address (#196). Whitelisting "android" lets the clock reach NTP, but it unfilters every
+  # package running as the system user (on Fire OS 7 that includes Amazon's protected
+  # logmanager). Fire OS 7 sets its clock through the filter (kindle-time.amazon.com), so
+  # it is not honoured there. Opt-in: SYSTEM_DNS=1.
+  if [[ ${SYSTEM_DNS:-0} == 1 && $SDK -ge 28 && $SDK -lt 30 ]]; then
+    note "SYSTEM_DNS=1 does not apply to Fire OS 7, which keeps its clock through the filter, so it stays off"
     SYSTEM_DNS=0
   fi
   # Android 7.1 gives a VPN NET_CAPABILITY_INTERNET only when it carries the default route.
@@ -148,7 +168,7 @@ if [[ $DRY_RUN == 0 ]]; then
     WHITELIST="${WHITELIST:+$WHITELIST,}com.amazon.firebat,com.amazon.avod"
   fi
   sed -i.dumbtv2 "s|^androidAppWhiteList = .*|androidAppWhiteList = ${WHITELIST:-<none>}|" "$CONF_OUT"
-  for want in '^#filterAutoUpdateURL' '^detectDNS = false' '^routeUnderlyingDNS = true' '^previousAutoUpdateURL = $'; do
+  for want in '^filterAutoUpdateURL = $' '^detectDNS = false' '^routeUnderlyingDNS = false' '^previousAutoUpdateURL = $'; do
     grep -Eq "$want" "$CONF_OUT" || die "config template changed upstream (missing: $want) — update scripts/dnsfilter.sh"
   done
   grep -Fqx "androidAppWhiteList = ${WHITELIST:-<none>}" "$CONF_OUT" ||
@@ -243,11 +263,12 @@ configure_in_app() {
   push_to_media "$name" || { note "could not put the list in $MEDIA"; return 1; }
   entries=$(grep -c . "$LIST")
   lines=("detectDNS = false" "fallbackDNS = ${upstream:-[$GW]::53::UDP}" "routeIPs = $ROUTES"
-    "routeUnderlyingDNS = true" "reloadIntervalDays = 3650" "filterHostsFile = FILTERHOSTS.TXT"
+    "routeUnderlyingDNS = false" "reloadIntervalDays = 3650" "filterHostsFile = FILTERHOSTS.TXT"
     "filterAutoUpdateURL = file:///storage/emulated/0/Android/media/$PKG/$name"
     "filterAutoUpdateURL_IDs = dumbtv" "filterAutoUpdateURL_categories = dumbtv"
     "filterAutoUpdateURL_switchs = true")
   [[ $FILTER_AUTOSTART == 0 ]] && lines+=("AUTOSTART = false")
+  [[ -n $WHITELIST ]] && lines+=("androidAppWhiteList = $WHITELIST")
   note "typing the settings into personalDNSfilter's config editor; leave the remote alone (about two minutes)"
   # Right after a first start the app's screen can stay unreadable to uiautomator ("null
   # root node") until another window has been in front; HOME and a new start clear it.
@@ -301,7 +322,7 @@ configure_in_app() {
 manual_steps() {
   adb_reconnect
   push_to_media "${SAVED_LIST:-dumbtv-blocklist.txt}" || die "push to $MEDIA failed"
-  acmd settings put secure always_on_vpn_app $PKG >/dev/null
+  if [[ ${FILTER_ALWAYS_ON:-1} == 0 ]]; then acmd settings delete secure always_on_vpn_app >/dev/null 2>&1; else acmd settings put secure always_on_vpn_app $PKG >/dev/null; fi
   step "one manual step ($(fireos_name) hides the app's files from adb)"
   if [[ -n $SAVED_LIST ]]; then
     note "the settings are saved in personalDNSfilter and point at the list; it only has to load it:"
@@ -315,7 +336,9 @@ manual_steps() {
   note "  3. in the last row, named <new>, press the edit button at its right end"
   note "  4. URL: file:///storage/emulated/0/Android/media/$PKG/dumbtv-blocklist.txt (three slashes),"
   note "     tick Active, press OK"
-  note "  5. reboot the TV, then run ./scripts/verify.sh: the Amazon hosts should answer 127.0.0.1"
+  note "  5. untick Configure filter update (or press BACK): that is when the app saves the table, and"
+  note "     HOME or a reboot before it loses the edits"
+  note "  6. reboot the TV, then run ./scripts/verify.sh: the Amazon hosts should answer 127.0.0.1"
   note "the app draws a phone-sized screen that some remotes cannot move through; docs/TROUBLESHOOTING.md"
   note "shows how to drive it over adb. DNS_UPSTREAM and the routing settings do not reach the app this way."
 }
@@ -326,9 +349,12 @@ if [[ $DRY_RUN == 0 ]]; then
   # The first launch creates DIR and writes a default config; the app is stopped
   # afterwards so it cannot write that default over the config we push next.
   # Being stopped here is harmless because the reboot below is what reloads it.
+  # VERSION.TXT is the last file of that default config. Stopped before it is written, the
+  # app takes the pushed config for an older version's at the next start and merges its
+  # defaults into it.
   dev "am start -n $PKG/.DNSProxyActivity" >/dev/null 2>&1
   for i in 1 2 3 4 5; do
-    dev "test -d $DIR" >/dev/null 2>&1 && break
+    dev "test -f $DIR/VERSION.TXT" >/dev/null 2>&1 && break
     sleep 4
   done
   # Without a download-info file, the first boot after setup sees no
@@ -371,7 +397,7 @@ if [[ $DRY_RUN == 0 && $restored == 0 ]]; then
     || die "push of FILTERHOSTS.TXT.DLD_CNT failed"
 fi
 
-acmd settings put secure always_on_vpn_app $PKG >/dev/null
+if [[ ${FILTER_ALWAYS_ON:-1} == 0 ]]; then acmd settings delete secure always_on_vpn_app >/dev/null 2>&1; else acmd settings put secure always_on_vpn_app $PKG >/dev/null; fi
 
 if [[ $SDK -lt 28 && $DRY_RUN == 0 ]]; then
   # Fire OS 6 drops always_on_vpn_app at boot, so the app's own boot receiver (AUTOSTART = true)
@@ -422,9 +448,23 @@ while read -r h; do
   esac
 done < <(expected_blocked)
 
-line=$(dev "ping -c1 -W2 www.youtube.com" | head -1)
+# An everyday host has to resolve, not merely escape the block: "unknown host" means the
+# filter forwards to a resolver the TV cannot reach, and every app that needs a name breaks.
+noanswer=0
+for attempt in 1 2 3; do
+  line=$(dev "ping -c1 -W2 www.youtube.com" | head -1)
+  case $line in
+    "") adb_reconnect ;;
+    *"unknown host"*|*"not known"*|*"cannot resolve"*) ;;
+    *) break ;;
+  esac
+  [[ $attempt -lt 3 ]] && sleep 10
+done
 case $line in
   *0.0.0.0*|*127.0.0.1*) printf '  %-34s WRONGLY BLOCKED\n' www.youtube.com; fail=1 ;;
+  *"unknown host"*|*"not known"*|*"cannot resolve"*)
+    printf '  %-34s NO ANSWER from %s\n' www.youtube.com "${DNS_UPSTREAM:-the router ($GW)}"; noanswer=1 ;;
+  "") printf '  %-34s no reply from the TV\n' www.youtube.com; fail=1 ;;
   *) printf '  %-34s allowed\n' www.youtube.com ;;
 esac
 
@@ -434,11 +474,19 @@ if [[ $fail == 1 ]]; then
   if [[ $(dev1 settings get secure always_on_vpn_app) == "$PKG" ]] &&
      dev 'ip addr show' | grep -Eq '^[0-9]+: tun[0-9]+:.*UP'; then
     note "the tunnel is up and always-on is set, yet DNS goes around it: if a reboot does not"
-    note "fix it, add FILTER_AUTOSTART=0 to dumbtv.conf and run this script again"
+    note "fix it, add FILTER_ALWAYS_ON=0 to dumbtv.conf and run this script again; if that does"
+    note "not help either, FILTER_AUTOSTART=0 instead (not both)"
   fi
   if [[ $restored == 1 ]]; then
     note "the config went in without adb push; if a reboot does not fix it, see \"Fire OS 8\" in docs/TROUBLESHOOTING.md"
   fi
+  exit 1
+fi
+if [[ $noanswer == 1 ]]; then
+  note "blocked names are answered by the filter, but nothing else resolves. The TV cannot"
+  note "reach ${DNS_UPSTREAM:-the router ($GW)} for DNS; a network that only allows its own"
+  note "resolver (a Pi-hole, an IoT VLAN) needs that one: ./scripts/configure.sh --dns-upstream <ip>,"
+  note "then run this script again. See docs/TROUBLESHOOTING.md."
   exit 1
 fi
 note "filter is live"

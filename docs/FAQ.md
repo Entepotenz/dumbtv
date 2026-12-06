@@ -108,10 +108,11 @@ the rest of the cleanup: the packages, the settings and the home screen.
 
 **Why its own launcher?**
 dumbtv home is open source and does not request an advertising ID or permission
-to install apps. Optional recommendations use TV listings access and internet for
-artwork, with no launcher account or analytics. Three additional permissions,
-limited to Android 8.1 and earlier, support Fire OS 6's Keeper.
-Check it yourself: `aapt2 dump permissions dumbtv-home.apk`.
+to install apps. Optional recommendations use read-only TV listings and internet
+access for artwork, with no launcher account or analytics. On Fire OS 7 and 8,
+`RECEIVE_BOOT_COMPLETED` lets it restart the DNS filter if Android kills it. The
+two Keeper permissions are limited to Android 8.1 and earlier. Check it yourself:
+`aapt2 dump permissions dumbtv-home.apk`.
 
 **Who made this?**
 [Muzzammil](https://x.com/DevMuzzammil), with people who ran it on their own TVs

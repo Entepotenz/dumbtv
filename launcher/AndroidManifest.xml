@@ -12,8 +12,10 @@
          maxSdkVersion keeps Fire OS 7/8 on the permission-free accessibility path. -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
         android:maxSdkVersion="27" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"
-        android:maxSdkVersion="27" />
+    <!-- Every version: personalDNSfilter's BootUpReceiver only takes broadcasts from apps that
+         hold this, and Filter uses it to restart a filter whose process was killed (#162).
+         A normal permission, granted at install, with no prompt. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REORDER_TASKS"
         android:maxSdkVersion="27" />
 
@@ -57,6 +59,34 @@
             android:excludeFromRecents="true"
             android:screenOrientation="landscape"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode" />
+
+        <activity
+            android:name=".IconPicker"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:screenOrientation="landscape"
+            android:windowSoftInputMode="stateHidden"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode" />
+
+        <activity
+            android:name=".ArtScreen"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:screenOrientation="landscape"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode" />
+
+        <!-- Art mode as the screensaver, chosen over adb (README, Art mode): Fire OS lists only
+             Amazon's own screensaver in its menu. -->
+        <service
+            android:name=".ArtDream"
+            android:exported="true"
+            android:label="@string/art"
+            android:permission="android.permission.BIND_DREAM_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.dreams.DreamService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
 
         <activity
             android:name=".Input"

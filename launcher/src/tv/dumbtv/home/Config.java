@@ -36,6 +36,21 @@ import java.util.TimeZone;
  */
 final class Config {
     static final String FILE = "home.conf";
+    /** Options › Export settings writes this copy into the media folder, for adb pull. */
+    static final String EXPORT = "home-export.conf";
+    /**
+     * Input to open right after the TV wakes: an input id, or "home" / unset to stay on Home.
+     */
+    static final String WAKE_INPUT = "wake_input";
+    /**
+     * How long on home with no key pressed before switching to {@link #WAKE_INPUT}, in minutes.
+     * "off", unset or 0 disables the idle switch.
+     */
+    static final String IDLE_INPUT = "idle_input";
+    /**
+     * Stops {@code idle_input}: "off", or until an epoch time in ms. Unset or "0" lets it run.
+     */
+    static final String IDLE_PAUSE = "idle_pause";
 
     static final class Choice {
         final String key, title;
@@ -65,9 +80,19 @@ final class Config {
     static final Choice LAYOUT = new Choice("layout", "Layout", "rows",
             new String[] {"rows", "grid"},
             new String[] {"Rows", "Grid"});
+    /**
+     * Where the rows sit. Bottom leaves the clock, Options and Settings at the top and moves the
+     * rows down to the bottom edge, so the middle of the screen shows the wallpaper.
+     */
+    static final Choice POSITION = new Choice("position", "Home position", "top",
+            new String[] {"top", "bottom"},
+            new String[] {"Top", "Bottom"});
     static final Choice ORDER = new Choice("order", "App order", "custom",
             new String[] {"custom", "recent"},
             new String[] {"Your order", "Recently used"});
+    static final Choice ALL_APPS = new Choice("all_apps", "All apps section", "off",
+            new String[] {"off", "on"},
+            new String[] {"Hidden", "Shown"});
     static final Choice LABELS = new Choice("labels", "App names", "focus",
             new String[] {"focus", "always", "never"},
             new String[] {"On focus", "Always", "Never"});
@@ -85,8 +110,8 @@ final class Config {
             new String[] {"auto", "tv", "home"},
             new String[] {"Automatic", "The TV's app", "dumbtv home"});
     static final Choice BACKGROUND = new Choice("background", "Background", "black",
-            new String[] {"black", "graphite", "midnight", "image", "adaptive", "adaptive-tint"},
-            new String[] {"Black", "Graphite", "Midnight", "Image file", "Adaptive solid", "Adaptive wallpaper tint"});
+            new String[] {"black", "graphite", "midnight", "image", "adaptive", "adaptive-tint", "aurora", "video"},
+            new String[] {"Black", "Graphite", "Midnight", "Image file", "Adaptive solid", "Adaptive wallpaper tint", "Aurora", "Video file"});
     static final Choice DIM = new Choice("dim", "Image dim", "40",
             new String[] {"0", "20", "40", "60", "80"},
             new String[] {"0%", "20%", "40%", "60%", "80%"});
@@ -105,18 +130,38 @@ final class Config {
 
     static final Choice TILE_STYLE = new Choice("tile_style", "App tile style", "original",
             new String[] {"original", "afterglow"}, new String[] {"Original", "Afterglow"});
-        static final Choice RECOMMENDATIONS = new Choice("recommendations", "App recommendations", "off",
+    static final Choice RECOMMENDATIONS = new Choice("recommendations", "App recommendations", "off",
             new String[] {"off", "on"}, new String[] {"Hidden", "Shown"});
-        static final Choice[] CHOICES = {ACCENT, TILES, LAYOUT, ORDER, LABELS, CLOCK, MEMORY, INPUTS, SWITCH, BACKGROUND, DIM, ROTATE, LOCK, TILE_STYLE, RECOMMENDATIONS};
+
+    /**
+     * What app tiles without a banner and input tiles sit on: the opaque dark card, or the corner
+     * chips' see-through fill, so the background shows through.
+     */
+    static final Choice TILE_FILL = new Choice("tile_fill", "Tile fill", "solid",
+            new String[] {"clear", "solid"}, new String[] {"See-through", "Solid"});
+    /** Options and Settings in the corner: text chips, or icon buttons whose name shows on focus. */
+    static final Choice CHIPS = new Choice("chips", "Chip style", "text",
+            new String[] {"text", "icons"}, new String[] {"Text", "Icons"});
+    /** The banner of hand-picked titles from {@link Library}; hidden anyway while it has none. */
+    static final Choice LIBRARY = new Choice("library", "Library banner", "on",
+            new String[] {"on", "off"}, new String[] {"Shown", "Hidden"});
+    /** The Art button next to Options: paintings from art/ in the media folder, see ArtView. */
+    static final Choice ART = new Choice("art", "Art mode", "off",
+            new String[] {"off", "on"}, new String[] {"Off", "On"});
+    static final Choice[] CHOICES = {ACCENT, TILES, LAYOUT, POSITION, ORDER, ALL_APPS, LABELS,
+            CLOCK, MEMORY, INPUTS, SWITCH, BACKGROUND, DIM, ROTATE, LOCK, TILE_STYLE, TILE_FILL,
+            CHIPS, LIBRARY, ART, RECOMMENDATIONS};
 
     /** Folder of wallpapers, next to home.conf, that Background › Image file rotates through. */
     static final String WALLPAPERS = "wallpapers";
+    /** Folder and list of {@link Library}, next to home.conf like the wallpapers. */
+    static final String LIBRARY_DIR = "library", LIBRARY_FILE = "library.conf";
     private static final String OFFSET = "wallpaper.offset";
 
     private static final int[] ACCENTS = {
         0xFFFFFFFF, 0xFF3D8BFF, 0xFF2BC4E8, 0xFF34C759, 0xFFFFB340, 0xFFFF5147, 0xFFFF5C9D, 0xFFA07CFF,
     };
-    private static final int[] BACKGROUNDS = {0xFF000000, 0xFF141518, 0xFF0B1220, 0xFF000000, 0xFF141518, 0xFF141518};
+    private static final int[] BACKGROUNDS = {0xFF000000, 0xFF141518, 0xFF0B1220, 0xFF000000, 0xFF141518, 0xFF141518, 0xFF000000, 0xFF000000};
 
     private static Config instance;
 
@@ -163,7 +208,7 @@ final class Config {
         signature = sig;
         values.clear();
         if (file.isFile()) read();
-        if (mergeShared()) save();
+        mergeShared();
         version++;
     }
 
@@ -193,14 +238,27 @@ final class Config {
      * write on Fire OS 8. The push is applied once: what was applied is remembered, so the same
      * file is not applied again and a later change on the TV is not overwritten by it.
      */
-    private boolean mergeShared() {
-        if (sharedFile == null || !sharedFile.isFile()) return false;
+    private void mergeShared() {
+        if (sharedFile == null || !sharedFile.isFile()) return;
         Map<String, String> incoming = parse(sharedFile);
-        if (incoming.isEmpty()) return false;
-        if (incoming.equals(parse(appliedFile))) return false;
+        if (incoming.isEmpty()) return;
+        if (incoming.equals(parse(appliedFile))) return;
+        Map<String, String> merged = new LinkedHashMap<>(values);
+        merged.putAll(incoming);
+        // The marker goes first and is taken back if the settings cannot be saved, so an import
+        // is applied exactly once: a saved import without its marker would be applied again on
+        // the next refresh, over whatever was changed in Options since.
+        if (!writeSettings(appliedFile, incoming)) {
+            signature = Long.MIN_VALUE;
+            return;
+        }
+        if (!writeSettings(file, merged)) {
+            if (!appliedFile.delete()) Log.w("dumbtv", "could not withdraw " + appliedFile);
+            signature = Long.MIN_VALUE;
+            return;
+        }
         values.putAll(incoming);
-        writeSettings(appliedFile, incoming);
-        return true;
+        signature = signature();
     }
 
     private void read() {
@@ -224,11 +282,21 @@ final class Config {
     }
 
     private void save() {
-        writeSettings(file, values);
-        signature = signature();
+        signature = writeSettings(file, values) ? signature() : Long.MIN_VALUE;
     }
 
-    private static void writeSettings(File target, Map<String, String> settings) {
+    /**
+     * Writes a copy of the settings into the media folder, the one folder adb can read on Fire OS
+     * 8. It has its own name so it is never taken for a push: pushing it back as home.conf
+     * restores it. Returns the copy, or null when it could not be written.
+     */
+    File export() {
+        if (shared == null || (!shared.isDirectory() && !shared.mkdirs())) return null;
+        File copy = new File(shared, EXPORT);
+        return writeSettings(copy, values) ? copy : null;
+    }
+
+    private static boolean writeSettings(File target, Map<String, String> settings) {
         File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
         try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
             w.write("# dumbtv home. Edit on the TV (Options) or here; unknown keys are kept.\n");
@@ -237,9 +305,11 @@ final class Config {
             }
         } catch (IOException e) {
             Log.w("dumbtv", "could not write " + tmp, e);
-            return;
+            return false;
         }
-        if (!tmp.renameTo(target)) Log.w("dumbtv", "could not replace " + target);
+        if (tmp.renameTo(target)) return true;
+        Log.w("dumbtv", "could not replace " + target);
+        return false;
     }
 
     String get(String key, String fallback) {
@@ -270,6 +340,15 @@ final class Config {
     void setList(String key, List<String> items) {
         // String.join is Android 8+; TextUtils.join keeps Fire OS 6 (Android 7.1) working.
         set(key, TextUtils.join(",", items));
+    }
+
+    /** Every key=value with this prefix in one string, to notice when any of them changes. */
+    String joined(String prefix) {
+        StringBuilder out = new StringBuilder();
+        for (Map.Entry<String, String> e : values.entrySet()) {
+            if (e.getKey().startsWith(prefix)) out.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        }
+        return out.toString();
     }
 
     void removePrefix(String... prefixes) {
@@ -354,6 +433,16 @@ final class Config {
         return tagged ? fit : null;
     }
 
+    /** Background › Video file: background.mp4 next to home.conf, the app's folder first. */
+    static final String VIDEO = "background.mp4";
+
+    File video() {
+        File own = new File(dir, VIDEO);
+        if (own.isFile()) return own;
+        File media = shared == null ? null : new File(shared, VIDEO);
+        return media != null && media.isFile() ? media : null;
+    }
+
     List<File> wallpapers() {
         List<File> out = new ArrayList<>();
         addPictures(new File(dir, WALLPAPERS), out);
@@ -366,6 +455,17 @@ final class Config {
             }
         });
         return out;
+    }
+
+    /** The library folder that holds a library.conf: the app's own first, then the media one. */
+    File libraryDir() {
+        File own = new File(dir, LIBRARY_DIR);
+        if (new File(own, LIBRARY_FILE).isFile()) return own;
+        if (shared != null) {
+            File media = new File(shared, LIBRARY_DIR);
+            if (new File(media, LIBRARY_FILE).isFile()) return media;
+        }
+        return null;
     }
 
     private static void addPictures(File folder, List<File> out) {

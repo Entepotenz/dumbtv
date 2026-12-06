@@ -61,10 +61,11 @@ The rules the code keeps, and that a change must keep too:
   touched.
 - Amazon packages are disabled, never uninstalled.
 - No app a person uses is removed unless they named it.
-- The launcher only requests internet access for recommendation artwork and
-  read-only TV listings, plus the three SDK-capped Fire OS 6 Keeper permissions.
-  Recommendations are opt-in, with no account access or analytics. CI enforces
-  the permission allowlist.
+- Optional recommendations read the local TV listings provider and use internet
+  access only for artwork. The launcher has no account access or analytics, and uses
+  `RECEIVE_BOOT_COMPLETED` to restart the DNS filter. Fire OS 6's two Keeper
+  permissions are capped at sdk 27.
+  CI enforces the permission allowlist.
 - Every step can be undone with `scripts/restore.sh`.
 
 Test on a real TV, say which one and which build in the pull request, and run the

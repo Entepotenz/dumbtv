@@ -18,7 +18,7 @@ previousAutoUpdateURL = <none>
 detectDNS = true
 fallbackDNS = 203.0.113.9::53::UDP
 routeIPs =
-routeUnderlyingDNS = false
+routeUnderlyingDNS = true
 showInitialInfoPopUp = true
 reloadIntervalDays = 7
 filterHostsFile = FILTERHOSTS.TXT
@@ -38,7 +38,7 @@ cp "$FAKE_CURL_DIR/${1##*/}" "$out"
 
 
 class RouteTest(unittest.TestCase):
-    def run_filter(self, props, sdk=28, conf="", feed=FEED):
+    def run_filter(self, props, sdk=28, conf="", feed=FEED, version=1506103):
         """Runs dnsfilter.sh; returns the result and the dnsfilter.conf it pushed, if any."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -53,7 +53,7 @@ class RouteTest(unittest.TestCase):
             state = tmp / "state.json"
             state.write_text(json.dumps({
                 "packages": {"dnsfilter.android": {"system": False, "enabled": True}},
-                "versions": {"dnsfilter.android": 1506103},
+                "versions": {"dnsfilter.android": version},
                 "routes": f"default via {GATEWAY} dev wlan0 table 1003 proto static",
                 "props": props,
                 "sdk": sdk,
@@ -66,7 +66,8 @@ class RouteTest(unittest.TestCase):
                        FAKE_TV_STATE=str(state), FAKE_TV_LOG=str(log), FAKE_CURL_DIR=str(files),
                        CONF=str(tmp / "dumbtv.conf"), REPORT=str(tmp / "report"),
                        PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-            for name in ("DNS_UPSTREAM", "SYSTEM_DNS", "FILTER_AUTOSTART", "DNSFILTER", "PRIME"):
+            for name in ("DNS_UPSTREAM", "SYSTEM_DNS", "FILTER_AUTOSTART", "FILTER_ALWAYS_ON",
+                         "DNSFILTER", "PRIME"):
                 env.pop(name, None)
             result = subprocess.run(
                 ["bash", str(ROOT / "scripts" / "dnsfilter.sh"), "-y", "--no-reboot"],
@@ -74,7 +75,8 @@ class RouteTest(unittest.TestCase):
             )
             pushed = tmp / "pushed" / "dnsfilter.conf"
             lines = pushed.read_text().splitlines() if pushed.exists() else None
-            touched = [c for c in log.read_text().splitlines()
+            self.commands = log.read_text().splitlines()
+            touched = [c for c in self.commands
                        if c.startswith(("pm ", "appops set", "settings put", "am start"))]
         self.touched = touched
         return result, lines
@@ -98,6 +100,14 @@ class RouteTest(unittest.TestCase):
         self.assertIn("does not look right", result.stderr)
         self.assertIsNone(conf)
         self.assertEqual(self.touched, [])
+
+    def test_a_newer_app_the_owner_installed_is_kept(self):
+        # adb refuses the downgrade, and uninstalling would wipe the app's own setup (#238).
+        result, conf = self.run_filter({"net.dns1": GATEWAY}, version=1506200)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1506200 is newer than the pinned 1506103; keeping it", result.stderr)
+        self.assertIsNotNone(conf)
+        self.assertNotIn("checksum ok", result.stderr)
 
     def test_ipv6_and_extra_dns_servers_go_inside_the_tunnel(self):
         # A router that hands out an IPv6 resolver by router advertisement, plus a public
@@ -127,9 +137,57 @@ class RouteTest(unittest.TestCase):
     def test_no_bypass_when_prime_is_blocked(self):
         self.assertEqual(self.whitelist(25, "PRIME=0\n"), ["androidAppWhiteList = <none>"])
 
-    def test_no_bypass_on_fire_os_7_and_8(self):
+    def test_the_download_list_is_empty_not_commented_out(self):
+        # The app merges a config with its defaults when it sees a new version, keeping only the
+        # keys present; a commented-out URL came back as its own lists (#207).
+        lines = self.pushed_conf({"net.dns1": GATEWAY}, sdk=25)
+        self.assertIn("filterAutoUpdateURL = ", lines)
+        self.assertIn("previousAutoUpdateURL = ", lines)
+        self.assertFalse([line for line in lines if line.startswith("#filterAutoUpdateURL")])
+
+    def test_the_vpn_is_not_rebuilt_when_the_networks_dns_changes(self):
+        # On, the app rebuilds its VPN as the TV's DNS servers change during boot, and a rebuild
+        # that reused tun0 left Fire OS 7 routing the VPN through the old interface's table.
+        lines = self.pushed_conf({"net.dns1": GATEWAY}, sdk=28)
+        self.assertIn("routeUnderlyingDNS = false", lines)
+
+    def test_the_app_is_stopped_only_after_its_default_config_is_complete(self):
+        self.pushed_conf({"net.dns1": GATEWAY}, sdk=25)
+        wait = "test -f /sdcard/Android/data/dnsfilter.android/files/PersonalDNSFilter/VERSION.TXT"
+        self.assertIn(wait, self.commands)
+        self.assertLess(self.commands.index(wait), self.commands.index("am force-stop dnsfilter.android"))
+
+    def test_the_filter_may_start_itself_on_tcl(self):
+        # TclAppBoot blocks the VPN service of an app without AUTO_START (#176).
+        self.pushed_conf({"net.dns1": GATEWAY}, sdk=34)
+        self.assertIn("appops set dnsfilter.android AUTO_START allow", self.touched)
+
+    def test_always_on_is_set_by_default(self):
+        self.pushed_conf({"net.dns1": GATEWAY}, sdk=28)
+        self.assertIn("settings put secure always_on_vpn_app dnsfilter.android", self.touched)
+
+    def test_always_on_can_be_left_to_the_apps_own_start(self):
+        # An AFTKRT whose system-started VPN never carried a lookup (#225, #226).
+        self.pushed_conf({"net.dns1": GATEWAY}, sdk=28, conf="FILTER_ALWAYS_ON=0\n")
+        self.assertIn("settings delete secure always_on_vpn_app", self.commands)
+        self.assertFalse([c for c in self.touched if "always_on_vpn_app" in c])
+
+    def test_both_starts_off_is_refused_before_any_change(self):
+        result, conf = self.run_filter({"net.dns1": GATEWAY}, sdk=28,
+                                       conf="FILTER_ALWAYS_ON=0\nFILTER_AUTOSTART=0\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing to start the filter", result.stderr)
+        self.assertIsNone(conf)
+        self.assertEqual(self.touched, [])
+
+    def test_no_bypass_on_fire_os_7_and_8_by_default(self):
         self.assertEqual(self.whitelist(28), ["androidAppWhiteList = <none>"])
-        self.assertEqual(self.whitelist(30, "SYSTEM_DNS=1\n"), ["androidAppWhiteList = <none>"])
+        self.assertEqual(self.whitelist(30), ["androidAppWhiteList = <none>"])
+
+    def test_the_clock_opt_in_is_honoured_on_fire_os_8_but_not_7(self):
+        # A Fire OS 8 stick never set its clock behind the filter (#196); Fire OS 7 does.
+        self.assertEqual(self.whitelist(30, "SYSTEM_DNS=1\n"), ["androidAppWhiteList = android"])
+        self.assertEqual(self.whitelist(28, "SYSTEM_DNS=1\n"), ["androidAppWhiteList = <none>"])
 
 
 if __name__ == "__main__":

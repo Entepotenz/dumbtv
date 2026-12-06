@@ -29,6 +29,18 @@ if args[:1] == ['disconnect']:
 if args[-1:] == ['get-state']:
     print('device')
     sys.exit(0)
+if state.get('crlf'):
+    # Some hosts' adb ends every line of shell output in CR LF.
+    sys.stdout.reconfigure(newline='\r\n')
+if len(args) == 5 and args[0] == '-s' and args[2] == 'install' and 'installs' in state:
+    # Installs the package the test named for this APK, at its versionCode.
+    name, code = state['installs']['package'], state['installs']['versionCode']
+    state['packages'][name] = {'system': False, 'enabled': True}
+    state.setdefault('versions', {})[name] = code
+    save()
+    print('Performing Streamed Install')
+    print('Success')
+    sys.exit(0)
 if len(args) == 5 and args[0] == '-s' and args[2] == 'push' and 'pushed' in state:
     # Keeps a copy of each pushed file, so a test can read what reached the TV.
     Path(state['pushed']).mkdir(parents=True, exist_ok=True)
@@ -60,6 +72,10 @@ if words[:1] == ['settings']:
         print('Bad arguments')
     elif verb == 'get' and len(rest) == 2:
         print(settings.get(f'{rest[0]}/{rest[1]}', 'null'))
+    elif verb == 'list' and len(rest) == 1:
+        for key, value in settings.items():
+            if key.startswith(rest[0] + '/'):
+                print(f'{key.split("/", 1)[1]}={value}')
     elif verb == 'delete' and len(rest) == 2:
         settings.pop(f'{rest[0]}/{rest[1]}', None)
         save()
@@ -127,7 +143,10 @@ elif words[:4] == ['pm', 'disable-user', '--user', '0']:
         save()
         print(f'Package {name} new state: disabled-user')
 elif words[:4] == ['pm', 'enable', '--user', '0']:
-    if words[4] in apps:
+    if apps.get(words[4], {}).get('system_disabled'):
+        # Shipped disabled by the system (state 2), which the shell may not change.
+        print(f'Security exception: Shell cannot change component state for {words[4]}/null to 1')
+    elif words[4] in apps:
         apps[words[4]]['enabled'] = True
         save()
         print(f'Package {words[4]} new state: enabled')
@@ -139,7 +158,24 @@ elif words[:2] == ['dumpsys', 'package']:
     print('    userId=10050')
     if words[2:] and words[2] in state.get('versions', {}):
         print(f"    versionCode={state['versions'][words[2]]} minSdk=21 targetSdk=29")
+elif words[:1] == ['cat'] and len(words) == 2 and words[1] in state.get('files', {}):
+    sys.stdout.write(state['files'][words[1]])
+elif words[:1] == ['cat'] and len(words) == 2:
+    print(f'cat: {words[1]}: No such file or directory', file=sys.stderr)
+    sys.exit(1)
+elif words[:2] == ['monkey', '-p'] and state.get('monkey_refused'):
+    print('** SYS_KEYS has no physical keys but with factor 2.0%.')
+elif words[:2] == ['monkey', '-p']:
+    print('Events injected: 1')
+elif words[:2] == ['am', 'start'] and '-p' in words and 'LEANBACK_LAUNCHER' in command:
+    name = words[words.index('-p') + 1]
+    if name in apps and name not in state.get('no_tv_activity', []):
+        state['front'] = f'{name}/.Splash'
+        save()
+        print(f'Starting: Intent {{ act=android.intent.action.MAIN pkg={name} }}')
+    else:
+        print('Error: Activity not started, unable to resolve Intent')
 elif command == 'ps -A -o NAME':
     print('NAME')
 elif command == 'dumpsys activity activities':
-    print('  mResumedActivity: ActivityRecord{1 u0 tv.dumbtv.home/.Home t1}')
+    print(f"  mResumedActivity: ActivityRecord{{1 u0 {state.get('front', 'tv.dumbtv.home/.Home')} t1}}")
