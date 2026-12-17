@@ -984,6 +984,7 @@ public final class Home extends Activity {
         }
         render(apps);
         render(allApps);
+        dropHiddenArt();
         render(inputs);
         background();
         tick();
@@ -1009,9 +1010,29 @@ public final class Home extends Activity {
                 apps.all = list;
                 render(apps);
                 render(allApps);
+                dropHiddenArt();
                 if (resumed) loadRecommendations();
             });
         });
+    }
+
+    /** Releases drawables of apps no longer shown in either apps section (#246). */
+    private void dropHiddenArt() {
+        java.util.Set<String> keep = new java.util.HashSet<>();
+        for (Row row : new Row[] {apps, allApps}) {
+            ViewGroup tiles = row.tiles();
+            for (int i = 0; i < tiles.getChildCount(); i++) {
+                View v = tiles.getChildAt(i);
+                if (v instanceof Tile) keep.add(((Tile) v).item.id);
+            }
+        }
+        for (Item it : apps.all) {
+            if (!keep.contains(it.id)) {
+                it.banner = null;
+                it.icon = null;
+                it.artRequested = false;
+            }
+        }
     }
 
     private boolean heroShown() {

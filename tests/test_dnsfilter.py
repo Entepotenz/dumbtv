@@ -9,6 +9,9 @@ import subprocess
 import tempfile
 import unittest
 
+from tests._fast import FakeAdbServer, fast_path
+from tests.fake_tv import handle as fake_tv_handle
+
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = "198.51.100.1"
 
@@ -38,7 +41,7 @@ cp "$FAKE_CURL_DIR/${1##*/}" "$out"
 
 
 class RouteTest(unittest.TestCase):
-    def run_filter(self, props, sdk=28, conf="", feed=FEED, version=1506103):
+    def run_filter(self, props, sdk=28, conf="", feed=FEED, version=1506103, extra_state=None):
         """Runs dnsfilter.sh; returns the result and the dnsfilter.conf it pushed, if any."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -50,32 +53,33 @@ class RouteTest(unittest.TestCase):
             bin_dir.mkdir()
             (bin_dir / "curl").write_text(CURL)
             (bin_dir / "curl").chmod(0o755)
-            state = tmp / "state.json"
-            state.write_text(json.dumps({
+            state = {
                 "packages": {"dnsfilter.android": {"system": False, "enabled": True}},
                 "versions": {"dnsfilter.android": version},
                 "routes": f"default via {GATEWAY} dev wlan0 table 1003 proto static",
                 "props": props,
                 "sdk": sdk,
                 "pushed": str(tmp / "pushed"),
-            }))
-            log = tmp / "commands.log"
-            log.touch()
+            }
+            if extra_state:
+                state.update(extra_state)
+            commands = []
             (tmp / "dumbtv.conf").write_text(conf)
-            env = dict(os.environ, ADB=str(ROOT / "tests" / "fake_tv.py"), ADB_SERIAL="test-tv",
-                       FAKE_TV_STATE=str(state), FAKE_TV_LOG=str(log), FAKE_CURL_DIR=str(files),
-                       CONF=str(tmp / "dumbtv.conf"), REPORT=str(tmp / "report"),
-                       PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-            for name in ("DNS_UPSTREAM", "SYSTEM_DNS", "FILTER_AUTOSTART", "FILTER_ALWAYS_ON",
-                         "DNSFILTER", "PRIME"):
-                env.pop(name, None)
-            result = subprocess.run(
-                ["bash", str(ROOT / "scripts" / "dnsfilter.sh"), "-y", "--no-reboot"],
-                env=env, capture_output=True, text=True, timeout=120,
-            )
+            with FakeAdbServer(tmp, lambda a: fake_tv_handle(a, state, commands.append)) as adb:
+                env = dict(os.environ, ADB=adb, ADB_SERIAL="test-tv",
+                           FAKE_CURL_DIR=str(files),
+                           CONF=str(tmp / "dumbtv.conf"), REPORT=str(tmp / "report"),
+                           PATH=fast_path(bin_dir))
+                for name in ("DNS_UPSTREAM", "SYSTEM_DNS", "FILTER_AUTOSTART", "FILTER_ALWAYS_ON",
+                             "DNSFILTER", "PRIME"):
+                    env.pop(name, None)
+                result = subprocess.run(
+                    ["bash", str(ROOT / "scripts" / "dnsfilter.sh"), "-y", "--no-reboot"],
+                    env=env, capture_output=True, text=True, timeout=120,
+                )
             pushed = tmp / "pushed" / "dnsfilter.conf"
             lines = pushed.read_text().splitlines() if pushed.exists() else None
-            self.commands = log.read_text().splitlines()
+            self.commands = commands
             touched = [c for c in self.commands
                        if c.startswith(("pm ", "appops set", "settings put", "am start"))]
         self.touched = touched
@@ -188,6 +192,16 @@ class RouteTest(unittest.TestCase):
         # A Fire OS 8 stick never set its clock behind the filter (#196); Fire OS 7 does.
         self.assertEqual(self.whitelist(30, "SYSTEM_DNS=1\n"), ["androidAppWhiteList = android"])
         self.assertEqual(self.whitelist(28, "SYSTEM_DNS=1\n"), ["androidAppWhiteList = <none>"])
+
+    def test_visible_but_unwritable_android_data_uses_android11_fallback(self):
+        # On some Fire OS 8 builds test -d $DIR succeeds while writes fail with Permission denied (#253).
+        result, conf = self.run_filter({"net.dns1": GATEWAY}, sdk=30,
+                                       extra_state={"unwritable_data": True, "no_backup": True})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIsNone(conf)
+        self.assertNotIn("push of dnsfilter.conf failed", result.stderr)
+        self.assertIn("one manual step", result.stdout)
+        self.assertNotIn("am force-stop dnsfilter.android", self.commands)
 
 
 if __name__ == "__main__":

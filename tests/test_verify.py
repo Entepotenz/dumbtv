@@ -7,6 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests._fast import FakeAdbServer, fast_path
+from tests.fake_verify_adb import handle as fake_verify_handle
+
 ROOT = Path(__file__).resolve().parents[1]
 LABEL = 'Service[label=dumbtv home button, feedbackType[FEEDBACK_GENERIC]]'
 # The launcher release this repo ships. The launcher on a TV can be older: up to
@@ -76,15 +79,14 @@ class VerifyTests(unittest.TestCase):
         replies.update(extra or {})
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            data, log = tmp / 'responses.json', tmp / 'calls.jsonl'
-            data.write_text(json.dumps(replies))
-            env = dict(os.environ, ADB=str(ROOT / 'tests/fake_verify_adb.py'),
-                       SERIAL='test-tv', CONF=str(tmp / 'absent.conf'),
-                       DNSFILTER=dnsfilter, LAUNCHER=launcher, KEEP_APPS=keep, FAKE_ADB_LOG=str(log),
-                       FAKE_ADB_RESPONSES=str(data))
-            result = subprocess.run(['bash', str(ROOT / 'scripts/verify.sh')],
-                                    env=env, text=True, capture_output=True)
-            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            calls = []
+            with FakeAdbServer(tmp, lambda a: fake_verify_handle(a, replies, calls)) as adb:
+                env = dict(os.environ, ADB=adb,
+                           SERIAL='test-tv', CONF=str(tmp / 'absent.conf'),
+                           DNSFILTER=dnsfilter, LAUNCHER=launcher, KEEP_APPS=keep,
+                           PATH=fast_path())
+                result = subprocess.run(['bash', str(ROOT / 'scripts/verify.sh')],
+                                        env=env, text=True, capture_output=True)
         self.assertNotIn('unexpected command', result.stdout + result.stderr)
         # The fake refuses any command it has no reply for, so nothing else reaches a TV.
         return result, calls
@@ -290,6 +292,18 @@ class VerifyTests(unittest.TestCase):
                                     alarms='other=1,min_futurity=0')
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('ok         alarm', result.stdout)
+
+    def test_fire_os_6_keeper_first_start_needs_min_futurity(self):
+        # SDK 25: the Keeper's cold-boot first start launches through an alarm, so
+        # the check reports it instead of skipping; missing stays a warning.
+        keeper = {'dumpsys activity services tv.dumbtv.home': {'out': 'isForeground=true'}}
+        result, _ = self.run_verify('', sdk='25', alarms='min_futurity=0', extra=keeper)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('ok         alarm', result.stdout)
+        result, _ = self.run_verify('', sdk='25', alarms='other=1', extra=keeper)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('warn       alarm', result.stdout)
+        self.assertIn('missing min_futurity=0', result.stdout)
 
     def test_a_futurity_that_only_starts_with_zero_is_not_zero(self):
         result, _ = self.run_verify(self.modern(LABEL), sdk='30', alarms='min_futurity=05000')
