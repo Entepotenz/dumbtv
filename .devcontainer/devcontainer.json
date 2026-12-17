@@ -8,7 +8,8 @@
 	"containerEnv": {
 		"JAVA_HOME": "/home/vscode/.local/share/dumbtv-toolchain/java",
 		"ANDROID_HOME": "/home/vscode/.local/share/dumbtv-toolchain/android-sdk",
-		"ANDROID_SDK_ROOT": "/home/vscode/.local/share/dumbtv-toolchain/android-sdk"
+		"ANDROID_SDK_ROOT": "/home/vscode/.local/share/dumbtv-toolchain/android-sdk",
+		"GIT_CONFIG_GLOBAL": "${containerWorkspaceFolder}/.devcontainer/.generated/gitconfig"
 	},
 	"remoteEnv": {
 		"PATH": "/home/vscode/.local/share/dumbtv-toolchain/java/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -21,9 +22,12 @@
 	"features": {
 		"ghcr.io/devcontainers/features/python:1": {}
 	},
-	"mounts": [
-		"source=${localEnv:HOME}/.ssh,target=/home/vscode/.ssh,type=bind",
-		"source=${localEnv:HOME}/.gitconfig,target=/home/vscode/.gitconfig,type=bind"
+	// Resolves the host's includeIf-based git profile (e.g. ~/git_personal_github/)
+	// into .devcontainer/.generated/gitconfig, used via GIT_CONFIG_GLOBAL below.
+	"initializeCommand": [
+		"bash",
+		"${localWorkspaceFolder}/.devcontainer/initializeCommand.sh",
+		"${localWorkspaceFolder}"
 	],
 	// Use 'forwardPorts' to make a list of ports inside the container available locally.
 	// "forwardPorts": [],

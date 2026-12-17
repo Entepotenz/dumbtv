@@ -1,3 +1,6 @@
+### Dev container ###
+.devcontainer/.generated/
+
 report/
 *.log
 .DS_Store
